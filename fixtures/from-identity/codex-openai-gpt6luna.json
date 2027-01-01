@@ -51,8 +51,8 @@
         "https://openai.com/policies/business-terms/"
       ],
       "model-urls": [
-        "https://developers.openai.com/api/docs/models/gpt-6-luna",
-        "https://openai.com/index/introducing-gpt-6-sol-and-luna/"
+        "https://openai.com/api/pricing/",
+        "https://platform.openai.com/docs/models"
       ],
       "scandal-urls": [
         "https://www.theatlantic.com/technology/archive/2025/03/libgen-meta-openai/682093/",
@@ -124,8 +124,8 @@
           ],
           "summary": "the GPT-6 Luna model has closed weights (openness = closed)",
           "sources": [
-            "https://developers.openai.com/api/docs/models/gpt-6-luna",
-            "https://openai.com/index/introducing-gpt-6-sol-and-luna/"
+            "https://openai.com/api/pricing/",
+            "https://platform.openai.com/docs/models"
           ],
           "actions": [
             {
@@ -153,6 +153,6 @@
     ]
   },
   "meta": {
-    "updated_at": 1795046370
+    "updated_at": 1798801467
   }
 }

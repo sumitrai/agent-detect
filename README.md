@@ -37,6 +37,22 @@ Invoke-WebRequest https://github.com/bevry-vibes/agent-detect/releases/latest/do
 The `-f` flag is load-bearing: without it, a mistyped asset name saves GitHub's "Not Found" page as the binary, which then fails to execute with a baffling error instead of a clear download failure.
 (`Invoke-WebRequest` already fails on HTTP errors.)
 
+**Scoop (Windows).** Install with [Scoop](https://scoop.sh/); the manifest includes both Windows x86_64 and ARM64 assets and installs `main/sqlite` as a dependency for live session-store detection:
+
+```powershell
+scoop bucket add bevry https://github.com/bevry-vibes/scoop-bucket
+scoop install bevry/agent-detect
+```
+
+**Homebrew (macOS Apple silicon and Linux).** Install with [Homebrew](https://brew.sh/); the formula includes the macOS arm64 and Linux x86_64/arm64 assets and installs `sqlite` as a dependency for live session-store detection:
+
+```sh
+brew trust bevry-vibes/tap
+brew install bevry-vibes/tap/agent-detect
+```
+
+Homebrew requires non-official taps to be trusted before loading their formulae, and installing only the fully qualified formula does not trust its dependencies; trust the tap first as shown. The formula supports Apple silicon macOS (macOS 15 Sequoia or newer) and Linux on x86_64 and arm64 via [Homebrew on Linux](https://docs.brew.sh/Homebrew-on-Linux) (Tier 1: Ubuntu 24.04 or newer, glibc 2.39 or newer). Intel macOS is not supported by the tap; use the raw `agent-detect-macos-x86_64` binary above. The wrapper adds Homebrew's keg-only `sqlite` to `PATH` for live session-store detection.
+
 **Optional dependencies.** The binary has no required runtime dependencies.
 Live detection inside some harnesses (Kilo Code, OpenCode, GitHub Copilot CLI, Crush, Hermes, MiniMax Code) reads that harness's local session store via the `sqlite3` CLI; when it is absent from `PATH` there, `identify`/`trailer`/`check-reciprocal` exit `6` (incomplete environment preventing run) instead of guessing — every other code path never spawns it, so a store-less environment needs nothing else installed.
 Zed is the exception: its `settings.json` resolves the pair, so it never needs `sqlite3`.
@@ -57,6 +73,37 @@ Identify your agent (harness, model, provider) via:
 # powershell (windows)
 .\agent-detect.exe identify   # machine-readable JSON report
 ```
+
+To see every agent that has appeared in the current session, in first-observed order:
+
+```sh
+./agent-detect identify --all   # compact JSONL: one object per line
+```
+
+To resolve an explicit ordered list without reading the session (duplicates repeat, order is preserved):
+
+```sh
+./agent-detect identify --agents=opencode-opencodego-deepseekv41flash,opencode-opencodego-glm53flash
+```
+
+`--latest` is the explicit spelling of the default single-agent mode. `--all` collapses duplicate agents; `--agents` does not deduplicate. An explicit list is resolved from the rule tables (recipe mode), so it works in a plain shell. Harnesses that store only their current model (no per-message history) return that single agent for `--all`.
+
+### actions and flags
+
+The top-level `--help` is the complete reference; this table is the quick vocabulary check.
+
+| action | dims options | modes options | action-only options |
+| --- | --- | --- | --- |
+| `identify` | `--harness` `--provider` `--model` (all three or none) | `--latest` `--all` `--agents=` | — |
+| `found` | same dims | — | — |
+| `explain` | same dims | — | — |
+| `check-reciprocal` | same dims | — | — |
+| `trailer co-author` / `trailer assisted-by` | same dims | `--latest` `--all` `--agents=` | — |
+| `index` / `registry` / `web` | one or all three dims | — | `--agent=` `--email=` `--platform=` `--search=` `--[no-]free` `--[no-]reciprocal` `--[no-]web` `--[no-]json` |
+
+Dims name a harness, provider, or model by id, name, or label. Outside `index`, a partial recipe is a missing-argument error; `index` accepts one dim (that entity) or all three (the agent). The index filters and output flags are index-only; every other action treats them as unrecognised.
+
+`identify` prints pretty JSON for the default/`--latest` case and compact JSONL for `--all`/`--agents`. `trailer` always prints one text line per agent, and policy incompleteness does not block it.
 
 ### reciprocity compliance
 
@@ -137,6 +184,20 @@ git commit --trailer "$(./agent-detect trailer assisted-by)"
 # powershell (windows)
 git commit --trailer "$(.\agent-detect.exe trailer assisted-by)"
 ```
+
+For a plan, changelog, or issue covering work from several agents in the current session, emit one line per agent:
+
+```sh
+./agent-detect trailer assisted-by --all
+```
+
+For a named list, preserve its order and duplicates:
+
+```sh
+./agent-detect trailer co-author --agents=opencode-opencodego-deepseekv41flash,opencode-opencodego-glm53flash
+```
+
+`--agents` writes the successful prefix before exiting with the first failure (for example exit `7` for an unknown id), so keep the lines already printed. `--all` fails closed instead: an observed agent that is not in the rule tables exits `7` with no lines.
 
 ### the registry website
 
