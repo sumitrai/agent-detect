@@ -9581,7 +9581,9 @@
       "reciprocal": false
     },
     "codex-openai-gpt6luna": {
-      "platforms": [],
+      "platforms": [
+        "darwin"
+      ],
       "reciprocal": false
     },
     "copilot-githubcopilot-claudesonnet5": {
