@@ -3057,6 +3057,8 @@ const CodexSessionMeta = struct {
     originator: ?[]const u8 = null,
     thread_source: ?[]const u8 = null,
     subagent: bool = false,
+    /// the thread that a subagent or guardian thread belongs to: its parent, else the root thread that `session_id` names.
+    owner: ?[]const u8 = null,
 };
 const CodexIndexEntry = struct { id: []const u8, updated_at: []const u8 };
 
@@ -3148,6 +3150,42 @@ fn codexProviderFor(provider: []const u8, cfg: *const CodexConfig) ?[]const u8 {
     return null;
 }
 
+/// the provider that a session's `model_provider` id names, across config.toml and every `<profile>.config.toml`.
+/// The rollout records the id but not the active profile, so definitions that disagree leave the provider unresolved (never-guess).
+/// A project's `.codex/config.toml` is not a source: Codex ignores `model_providers` there.
+fn codexProviderAcross(provider: []const u8, configs: []const CodexConfig) ?[]const u8 {
+    var found: ?[]const u8 = null;
+    for (configs) |*cfg| {
+        const defined = for (cfg.providers) |p| {
+            if (std.mem.eql(u8, p.id, provider) and p.base_url.len > 0) break true;
+        } else false;
+        if (!defined) continue;
+        const resolved = codexProviderFor(provider, cfg) orelse return null;
+        if (found) |f| {
+            if (!std.mem.eql(u8, f, resolved)) return null;
+        }
+        found = resolved;
+    }
+    // no file defines the id, so only Codex's built-in ids can still resolve
+    return found orelse codexProviderFor(provider, &.{});
+}
+
+/// config.toml first, then every `$CODEX_HOME/<profile>.config.toml`.
+/// Assumption: an unreadable profile file is skipped, so a disagreement inside it is not seen.
+fn codexConfigLayers(a: std.mem.Allocator, io: std.Io, codex_home: []const u8, base: CodexConfig) ![]const CodexConfig {
+    var layers: std.ArrayList(CodexConfig) = .empty;
+    try layers.append(a, base);
+    var dir = std.Io.Dir.cwd().openDir(io, codex_home, .{ .iterate = true }) catch return layers.items;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |ent| {
+        if (ent.kind == .directory or !std.mem.endsWith(u8, ent.name, ".config.toml")) continue;
+        const data = dir.readFileAlloc(io, ent.name, a, @enumFromInt(1 << 20)) catch continue;
+        try layers.append(a, try codexConfigParse(a, data));
+    }
+    return layers.items;
+}
+
 fn codexSessionMetaFromData(a: std.mem.Allocator, data: []const u8) ?CodexSessionMeta {
     const nl = std.mem.indexOfScalar(u8, data, '\n') orelse data.len;
     const line = std.mem.trim(u8, data[0..nl], " \t\r");
@@ -3166,13 +3204,24 @@ fn codexSessionMetaFromData(a: std.mem.Allocator, data: []const u8) ?CodexSessio
         .thread_source = jstr(po, "thread_source"),
     };
     if (meta.thread_source) |ts| {
-        if (std.mem.eql(u8, ts, "guardian_review")) meta.subagent = true;
+        if (std.mem.eql(u8, ts, "guardian_review") or std.mem.eql(u8, ts, "subagent")) meta.subagent = true;
     }
     if (po.get("source")) |src| {
         if (src == .object and src.object.get("subagent") != null) meta.subagent = true;
     }
     if (jstr(po, "parent_thread_id")) |pid| {
-        if (pid.len > 0) meta.subagent = true;
+        if (pid.len > 0) {
+            meta.subagent = true;
+            meta.owner = pid;
+        }
+    }
+    // Assumption: every observed guardian rollout has a parent id. If one has none, its `session_id` should name the root thread.
+    // An id equal to its own gives no owner, and would make the lookup loop on itself.
+    if (meta.subagent and meta.owner == null) {
+        const own = jstr(po, "id") orelse "";
+        if (jstr(po, "session_id")) |sid| {
+            if (sid.len > 0 and !std.mem.eql(u8, sid, own)) meta.owner = sid;
+        }
     }
     return meta;
 }
@@ -3202,8 +3251,17 @@ fn codexSessionMeta(a: std.mem.Allocator, io: std.Io, path: []const u8) ?CodexSe
     defer file.close(io);
     var read_buf: [4096]u8 = undefined;
     var reader = file.reader(io, &read_buf);
-    const data = reader.interface.allocRemaining(a, .limited64(1 << 20)) catch return null;
-    return codexSessionMetaFromData(a, data);
+    const size = reader.getSize() catch return null;
+    // `session_meta` is the first line. Read only that line, because a long session makes the rollout larger than any fixed limit.
+    // The line has no fixed size (it can hold the base instructions), so the window grows, up to 16 MiB.
+    var window: u64 = @min(size, 1 << 16);
+    while (true) {
+        reader.seekTo(0) catch return null;
+        const data = reader.interface.readAlloc(a, @intCast(window)) catch return null;
+        if (window >= size or std.mem.indexOfScalar(u8, data, '\n') != null) return codexSessionMetaFromData(a, data);
+        if (window >= (1 << 24)) return null;
+        window = @min(size, window * 4);
+    }
 }
 
 fn codexTurnModel(a: std.mem.Allocator, io: std.Io, path: []const u8) ?[]const u8 {
@@ -3212,13 +3270,16 @@ fn codexTurnModel(a: std.mem.Allocator, io: std.Io, path: []const u8) ?[]const u
     var read_buf: [4096]u8 = undefined;
     var reader = file.reader(io, &read_buf);
     const size = reader.getSize() catch return null;
+    // Read from the end, because the newest turn decides the model. The window doubles, as one turn can hold megabytes of tool output.
+    // 64 MiB bounds the memory use; past it, the config.toml model applies.
     var window: u64 = @min(size, 1 << 18);
     while (true) {
         reader.seekTo(size - window) catch return null;
         const data = reader.interface.allocRemaining(a, .limited64(window + 1)) catch return null;
+        // the window can start in the middle of a line, so drop the first partial line
         const view = if (window >= size) data else if (std.mem.indexOfScalar(u8, data, '\n')) |nl| data[nl + 1 ..] else data[data.len..];
         if (codexTurnModelFromData(a, view)) |m| return m;
-        if (window >= size or window >= (1 << 23)) return null;
+        if (window >= size or window >= (1 << 26)) return null;
         window = @min(size, window * 2);
     }
 }
@@ -3372,6 +3433,12 @@ fn codexAuthPostureFromData(a: std.mem.Allocator, data: []const u8) ?[]const u8 
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, data, .{}) catch return null;
     if (parsed != .object) return null;
     const o = parsed.object;
+    // Codex obeys `auth_mode` first, so a saved API key does not override a ChatGPT sign-in. An unknown mode keeps the static fallback.
+    if (jstr(o, "auth_mode")) |mode| {
+        if (std.mem.eql(u8, mode, "apikey")) return "never";
+        if (std.mem.eql(u8, mode, "chatgpt") or std.mem.eql(u8, mode, "chatgptAuthTokens")) return "opt-out";
+        return null;
+    }
     if (o.get("OPENAI_API_KEY")) |v| {
         if (v == .string and v.string.len > 0) return "never";
     }
@@ -3389,7 +3456,7 @@ fn codexAuthPosture(a: std.mem.Allocator, io: std.Io, codex_home: []const u8) ?[
 
 /// Codex — the CLI, the IDE extension and the ChatGPT desktop app all run the same `codex` runtime.
 /// The rollout session is the source of truth for the provider and model; config.toml supplies defaults only.
-/// CODEX_THREAD_ID names the active rollout; otherwise the newest user-thread rollout whose cwd matches is used.
+/// CODEX_THREAD_ID names the active rollout; without it, the newest user-thread rollout whose cwd matches is used.
 fn detectCodex(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, home: []const u8, d: *Detection) !void {
     const codex_home = codexHome(a, env, home);
     if (codex_home.len == 0) return;
@@ -3410,16 +3477,23 @@ fn detectCodex(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ
     var path: ?[]const u8 = null;
     var meta: ?CodexSessionMeta = null;
     if (codexThreadIdValid(thread)) {
-        if (codexRolloutForThread(a, io, codex_home, thread)) |p| {
-            if (codexSessionMeta(a, io, p)) |m| {
-                if (!m.subagent) {
-                    path = p;
-                    meta = m;
-                }
+        // a subagent or guardian thread reports the user thread that owns it, found by id.
+        // Subagents can nest, so follow the owners; the limit of 8 only stops a cycle in damaged files.
+        var id = thread;
+        var hops: usize = 0;
+        while (hops < 8 and codexThreadIdValid(id)) : (hops += 1) {
+            const p = codexRolloutForThread(a, io, codex_home, id) orelse break;
+            const m = codexSessionMeta(a, io, p) orelse break;
+            if (!m.subagent) {
+                path = p;
+                meta = m;
+                break;
             }
+            id = m.owner orelse break;
         }
     }
-    if (path == null and cwd.len > 0) {
+    // the cwd match can pick a different chat in the same directory, so it runs only when no thread id names the session
+    if (path == null and thread.len == 0 and cwd.len > 0) {
         if (codexRolloutForCwd(a, io, codex_home, cwd)) |p| {
             if (codexSessionMeta(a, io, p)) |m| {
                 if (!m.subagent) {
@@ -3453,7 +3527,7 @@ fn detectCodex(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ
             }
         }
     }
-    const provider_id = if (provider_raw) |p| codexProviderFor(p, &cfg) else codexProviderFor("openai", &cfg);
+    const provider_id = codexProviderAcross(provider_raw orelse "openai", try codexConfigLayers(a, io, codex_home, cfg));
     if (provider_id) |pid| {
         try setProvider(a, d, pid);
         if (provider_raw) |p| {
@@ -6149,4 +6223,69 @@ test "vibeWorkingDirFromMeta: environment.working_directory with origin_director
     const none = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{}", .{});
     defer none.deinit();
     try std.testing.expect(vibeWorkingDirFromMeta(none.value) == null);
+}
+
+test "codexAuthPostureFromData: auth_mode wins over a saved API key" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("opt-out", codexAuthPostureFromData(a, "{\"auth_mode\":\"chatgpt\",\"OPENAI_API_KEY\":\"sk-test\",\"tokens\":{}}").?);
+    try std.testing.expectEqualStrings("never", codexAuthPostureFromData(a, "{\"auth_mode\":\"apikey\",\"OPENAI_API_KEY\":\"sk-test\",\"tokens\":{}}").?);
+    try std.testing.expect(codexAuthPostureFromData(a, "{\"auth_mode\":\"agentIdentity\",\"OPENAI_API_KEY\":\"sk-test\"}") == null);
+    // files from before auth_mode keep the shape inference
+    try std.testing.expectEqualStrings("never", codexAuthPostureFromData(a, "{\"OPENAI_API_KEY\":\"sk-test\"}").?);
+}
+
+test "codexProviderAcross: profile definitions resolve, and a disagreement stays unresolved" {
+    const deepseek = CodexConfig{ .providers = &.{.{ .id = "relay", .base_url = "https://api.deepseek.com/v1" }} };
+    const mistral = CodexConfig{ .providers = &.{.{ .id = "relay", .base_url = "https://api.mistral.ai/v1" }} };
+    const unknown = CodexConfig{ .providers = &.{.{ .id = "relay", .base_url = "https://relay.example/v1" }} };
+    try std.testing.expectEqualStrings("deepseek", codexProviderAcross("relay", &.{ .{}, deepseek }).?);
+    try std.testing.expect(codexProviderAcross("relay", &.{ deepseek, mistral }) == null);
+    try std.testing.expect(codexProviderAcross("relay", &.{ deepseek, unknown }) == null);
+    try std.testing.expect(codexProviderAcross("relay", &.{.{}}) == null);
+    try std.testing.expectEqualStrings("openai", codexProviderAcross("openai", &.{ .{}, deepseek }).?);
+}
+
+test "detectCodex: large rollouts, guardian threads, and unknown threads" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try std.fs.path.join(a, &.{ try std.process.currentPathAlloc(io, a), ".zig-cache", "tmp", &tmp.sub_path });
+    const day = "sessions/2026/12/27";
+    try tmp.dir.createDirPath(io, day);
+
+    // the user thread is larger than 1 MiB
+    const padding = try a.alloc(u8, 1 << 21);
+    @memset(padding, 'x');
+    const user = try std.fmt.allocPrint(a, "{s}\n{{\"type\":\"event_msg\",\"payload\":\"{s}\"}}\n{s}\n", .{
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"aaaa\",\"session_id\":\"aaaa\",\"cwd\":\"/work\",\"model_provider\":\"openai\",\"thread_source\":\"user\"}}",
+        padding,
+        "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.6-terra\"}}",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = day ++ "/rollout-1-aaaa.jsonl", .data = user });
+    // a different chat in the same directory
+    try tmp.dir.writeFile(io, .{ .sub_path = day ++ "/rollout-2-bbbb.jsonl", .data = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"bbbb\",\"session_id\":\"bbbb\",\"cwd\":\"/work\",\"model_provider\":\"openai\",\"thread_source\":\"user\"}}\n{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6-sol\"}}\n" });
+    // a guardian thread that belongs to the user thread
+    try tmp.dir.writeFile(io, .{ .sub_path = day ++ "/rollout-3-cccc.jsonl", .data = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"cccc\",\"session_id\":\"aaaa\",\"cwd\":\"/work\",\"model_provider\":\"openai\",\"thread_source\":\"guardian_review\"}}\n{\"type\":\"turn_context\",\"payload\":{\"model\":\"codex-auto-review\"}}\n" });
+
+    var env = std.process.Environ.Map.init(a);
+    try env.put("CODEX_HOME", root);
+    try env.put("PWD", "/work");
+    for ([_][]const u8{ "aaaa", "cccc" }) |thread| {
+        try env.put("CODEX_THREAD_ID", thread);
+        var d = Detection{};
+        try detectCodex(a, io, &env, "", &d);
+        try std.testing.expectEqualStrings("gpt56terra", d.model_id.?);
+        try std.testing.expectEqualStrings("openai", d.provider_id.?);
+    }
+    // a thread without a rollout never takes the model of another chat in the same directory
+    try env.put("CODEX_THREAD_ID", "dddd");
+    var d = Detection{};
+    try detectCodex(a, io, &env, "", &d);
+    try std.testing.expect(d.model_id == null);
 }
